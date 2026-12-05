@@ -12,7 +12,6 @@ charts_dir.mkdir(exist_ok=True)
 print(f"Načítám graf ze souboru: {file_path}")
 
 # Načtení orientovaného grafu ze seznamu hran
-# Ignorujeme řádky začínající znakem '%' pomocí parametru comments='%'
 G = nx.read_edgelist(file_path, create_using=nx.DiGraph(), nodetype=int, comments='%')
 
 # Základní informace o síti
@@ -24,7 +23,7 @@ print(f"Počet vrcholů (N): {num_nodes}")
 print(f"Počet hran (M): {num_edges}")
 print(f"Hustota sítě (d): {density:.6f}")
 
-# Výpočet stupňů (vzhledem k tomu, že graf je orientovaný, spočteme celkový, vstupní a výstupní stupeň)
+# Výpočet stupňů
 in_degrees = dict(G.in_degree())
 out_degrees = dict(G.out_degree())
 both_degrees = dict(G.degree())
@@ -36,7 +35,7 @@ max_degree = np.max(deg_values)
 print(f"Průměrný stupeň: {avg_degree:.2f}")
 print(f"Maximální stupeň: {max_degree}")
 
-# Uložíme grafy do samostatné složky pro ruční vložení do PDF.
+# Uložíme grafy
 plt.figure(figsize=(10, 5))
 plt.hist(deg_values, bins=50, log=True, color='skyblue', edgecolor='black')
 plt.title("Distribuce stupňů (logaritmická škála na ose Y)")
@@ -47,11 +46,7 @@ plt.tight_layout()
 plt.savefig(charts_dir / "distribuce_stupnu.png", dpi=200)
 plt.close()
 
-# iii. Centrality
-# Vzhledem k velikosti sítě (23k+ uzlů) může být výpočet Betweenness a Closeness centrality na celém grafu pomalejší.
-# Spočítáme Degree Centrality a pro ilustraci Betweenness/Closeness na největší komponentě nebo aproximací,
-# případně na celém grafu, pokud to časově vyhovuje.
-
+# Centrality
 print("Počítám Degree Centrality...")
 deg_centrality = nx.degree_centrality(G)
 
@@ -59,32 +54,99 @@ print("Počítám In-Degree a Out-Degree Centrality...")
 in_deg_centrality = nx.in_degree_centrality(G)
 out_deg_centrality = nx.out_degree_centrality(G)
 
-# Pro Betweenness a Closeness použijeme k-samplování (např. 200 uzlů) pro rychly odhad, abychom nečekali příliš dlouho
-print("Aproximuji Betweenness Centrality (výběr 200 uzlů)...")
-bet_centrality = nx.betweenness_centrality(G, k=200, seed=42)
+# Menší vzorek výrazně zkracuje výpočet; vyšší hodnota zvyšuje přesnost odhadu.
+BETWEENNESS_SAMPLE_SIZE = 20
+print(f"Aproximuji Betweenness Centrality (výběr {BETWEENNESS_SAMPLE_SIZE} uzlů)...")
+bet_centrality = nx.betweenness_centrality(
+    G, k=min(BETWEENNESS_SAMPLE_SIZE, num_nodes), seed=42
+)
 
-# Výpis TOP 10 center/hubů
-top_degree = sorted(deg_centrality.items(), key=lambda x: x[1], reverse=True)[:10]
-top_betweenness = sorted(bet_centrality.items(), key=lambda x: x[1], reverse=True)[:10]
+print("Aproximuji Closeness Centrality (výběr 100 zdrojových uzlů)...")
+node_list = list(G)
+node_index = {node: index for index, node in enumerate(node_list)}
+sample_size = min(100, num_nodes)
+sampled_indices = np.random.default_rng(seed=42).choice(
+    num_nodes, size=sample_size, replace=False
+)
+sampled_sources = [node_list[index] for index in sampled_indices]
+is_sampled_source = np.zeros(num_nodes, dtype=bool)
+is_sampled_source[sampled_indices] = True
+reachable_from_sample = np.zeros(num_nodes, dtype=np.int32)
+distance_sums = np.zeros(num_nodes, dtype=np.float64)
 
-df_centrality = pd.DataFrame({
-    'Uzel (Degree)': [x[0] for x in top_degree],
-    'Degree Centrality': [x[1] for x in top_degree],
-    'Uzel (Betweenness)': [x[0] for x in top_betweenness],
-    'Betweenness Centrality (aprox.)': [x[1] for x in top_betweenness]
-})
+for source in sampled_sources:
+    for node, distance in nx.single_source_shortest_path_length(G, source).items():
+        index = node_index[node]
+        reachable_from_sample[index] += 1
+        distance_sums[index] += distance
+
+closeness_values = np.zeros(num_nodes, dtype=np.float64)
+for index in range(num_nodes):
+    reachable_count = reachable_from_sample[index] - int(is_sampled_source[index])
+    effective_sample_size = sample_size - int(is_sampled_source[index])
+    if reachable_count > 0 and effective_sample_size > 0:
+        mean_distance = distance_sums[index] / reachable_count
+        closeness_values[index] = (reachable_count / effective_sample_size) / mean_distance
+closeness_approx = dict(zip(node_list, closeness_values))
+
+def calculate_pagerank(graph, alpha=0.85, max_iter=200, tol=1e-8):
+    nodes = list(graph)
+    node_count = len(nodes)
+    rank = dict.fromkeys(nodes, 1.0 / node_count)
+    personalization = dict.fromkeys(nodes, 1.0 / node_count)
+    dangling_nodes = [node for node in nodes if graph.out_degree(node) == 0]
+
+    for _ in range(max_iter):
+        dangling_sum = alpha * sum(rank[node] for node in dangling_nodes)
+        next_rank = {
+            node: (1.0 - alpha) * personalization[node] + dangling_sum * personalization[node]
+            for node in nodes
+        }
+        for node in nodes:
+            out_degree = graph.out_degree(node)
+            if out_degree:
+                share = alpha * rank[node] / out_degree
+                for neighbor in graph.successors(node):
+                    next_rank[neighbor] += share
+
+        error = sum(abs(next_rank[node] - rank[node]) for node in nodes)
+        rank = next_rank
+        if error < tol:
+            return rank
+
+    raise nx.PowerIterationFailedConvergence(max_iter)
+
+print("Počítám PageRank...")
+pagerank = calculate_pagerank(G)
+
+# Výpis TOP 10 uzlů pro každou metriku.
+centralities = {
+    "Degree Centrality": deg_centrality,
+    "In-degree Centrality": in_deg_centrality,
+    "Out-degree Centrality": out_deg_centrality,
+    "Betweenness Centrality (aprox.)": bet_centrality,
+    "Closeness Centrality (aprox.)": closeness_approx,
+    "PageRank": pagerank,
+}
+centrality_rows = []
+for metric, values in centralities.items():
+    centrality_rows.extend(
+        {"Centralita": metric, "Uzel": node, "Hodnota": value}
+        for node, value in sorted(values.items(), key=lambda item: item[1], reverse=True)[:10]
+    )
+df_centrality = pd.DataFrame(centrality_rows)
 
 print("\n--- TOP 10 UZLŮ PODLE CENTRALIT ---")
 print(df_centrality.to_string(index=False))
 
-# iv. Shlukovací koeficient (Clustering Coefficient - CC) a shlukovací efekt
+# Shlukovací koeficient
 # Převádíme graf na neorientovaný pro standardní výpočet shlukovacího koeficientu
 G_undirected = G.to_undirected()
 
 avg_cc = nx.average_clustering(G_undirected)
 print(f"Průměrný shlukovací koeficient (CC) sítě: {avg_cc:.6f}")
 
-# Shlukovací efekt: průměrný CC pro vrcholy daného stupně.
+# Shlukovací efekt
 clustering_per_node = nx.clustering(G_undirected)
 degree_per_node = dict(G_undirected.degree())
 deg_to_cc = {}
@@ -117,9 +179,7 @@ if positive_clustering:
     plt.savefig(charts_dir / "shlukovaci_efekt.png", dpi=200)
     plt.close()
 
-# v. Souvislost - počet souvislých komponent a distribuce jejich velikostí
-# Jelikož je graf orientovaný, zkoumáme Slabě souvislé komponenty (Weakly Connected Components)
-# a Silně souvislé komponenty (Strongly Connected Components)
+# Souvislost - počet souvislých komponent a distribuce jejich velikostí
 
 wcc = list(nx.weakly_connected_components(G))
 scc = list(nx.strongly_connected_components(G))
@@ -133,15 +193,41 @@ scc_sizes = [len(c) for c in scc]
 print(f"Největší slabě souvislá komponenta obsahuje {max(wcc_sizes)} uzlů ({(max(wcc_sizes)/num_nodes)*100:.2f}% sítě).")
 print(f"Největší silně souvislá komponenta obsahuje {max(scc_sizes)} uzlů.")
 
-plt.figure(figsize=(10, 5))
-plt.hist(wcc_sizes, bins=50, log=True, color='purple', edgecolor='black')
-plt.title("Distribuce velikostí slabě souvislých komponent")
-plt.xlabel("Velikost komponenty")
-plt.ylabel("Počet komponent (log)")
-plt.grid(True, which="both", ls="--", alpha=0.5)
-plt.tight_layout()
-plt.savefig(charts_dir / "velikosti_komponent.png", dpi=200)
-plt.close()
+def plot_component_distribution(sizes, title, output_path, color):
+    max_size = max(sizes)
+    bins = np.unique(np.geomspace(1, max_size + 1, num=50).astype(int))
+    bins = np.unique(np.append(bins, max_size + 1))
+
+    plt.figure(figsize=(10, 5))
+    plt.hist(sizes, bins=bins, log=True, color=color, edgecolor='black')
+    plt.xscale('log')
+    plt.title(title)
+    plt.xlabel("Velikost komponenty (logaritmická osa)")
+    plt.ylabel("Počet komponent (log)")
+    plt.grid(True, which="both", ls="--", alpha=0.5)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=200)
+    plt.close()
+
+
+plot_component_distribution(
+    wcc_sizes,
+    "Distribuce velikostí slabě souvislých komponent",
+    charts_dir / "velikosti_komponent.png",
+    "purple",
+)
+plot_component_distribution(
+    wcc_sizes[1:],
+    "Slabě souvislé komponenty bez největší komponenty",
+    charts_dir / "velikosti_ostatnich_slab_souvislych_komponent.png",
+    "mediumpurple",
+)
+plot_component_distribution(
+    scc_sizes,
+    "Distribuce velikostí silně souvislých komponent",
+    charts_dir / "velikosti_silne_souvislych_komponent.png",
+    "teal",
+)
 
 # Pro komunitní detekci použijeme neorientovaný graf G_undirected
 print("1. Spouštím Louvainův algoritmus pro detekci komunit...")
@@ -164,6 +250,38 @@ print(f"--- LABEL PROPAGATION (LPA) ---")
 print(f"Počet komunit: {len(lpa_communities)}")
 print(f"Velikost komunit - Průměrná: {np.mean(lpa_sizes):.2f}, Min: {min(lpa_sizes)}, Max: {max(lpa_sizes)}")
 print(f"Modularita: {lpa_modularity:.4f}\n")
+
+# Export pro Gephi
+louvain_class = {
+    node: community_id
+    for community_id, community in enumerate(louvain_communities)
+    for node in community
+}
+lpa_class = {
+    node: community_id
+    for community_id, community in enumerate(lpa_communities)
+    for node in community
+}
+node_attributes = {
+    "label": {node: str(node) for node in G},
+    "in_degree": in_degrees,
+    "out_degree": out_degrees,
+    "degree": both_degrees,
+    "degree_centrality": deg_centrality,
+    "in_degree_centrality": in_deg_centrality,
+    "out_degree_centrality": out_deg_centrality,
+    "betweenness_approx": bet_centrality,
+    "closeness_approx": closeness_approx,
+    "pagerank": pagerank,
+    "modularity_class": louvain_class,
+    "lpa_class": lpa_class,
+}
+for attribute, values in node_attributes.items():
+    nx.set_node_attributes(G, values, attribute)
+
+gephi_path = charts_dir / "google_plus_gephi.gexf"
+nx.write_gexf(G, gephi_path)
+print(f"Soubor pro Gephi je uložen: {gephi_path}")
 
 fig, axes = plt.subplots(1, 2, figsize=(15, 5))
 axes[0].hist(louvain_sizes, bins=20, color='orange', edgecolor='black', log=True)
