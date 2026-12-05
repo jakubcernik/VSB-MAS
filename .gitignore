@@ -2,6 +2,3 @@
 __pycache__/
 *.py[cod]
 .venv/
-
-# Generated analysis report
-/Analiza_Socialni_Site_Report.pdf
